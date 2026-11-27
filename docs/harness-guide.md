@@ -45,6 +45,7 @@ Decisions made during M0 to do something later. Check this list at the start of 
 | D5 | Decide whether to fix the snake_case mapping line in `ooyok-doc/brainstrom/workout-log/data/front-schema.md` (the API returns camelCase) | open question for the owner |
 | D6 | Decide whether to uncomment `.vscode/` and `.idea/` in `.gitignore` | open question for the owner |
 | D7 | Add the remaining CI gates from `testing-guide.md`: Schemathesis (property-based API tests from the OpenAPI schema) and the OpenAPI diff check (committed `openapi.json` snapshot must match the app; add `just openapi`) | M1, with the first versioned endpoints |
+| D8 | Firebase Authentication setup (`GCP-set-up-guide.md` §6) and the Firebase CLI; skipped in the M0 GCP bootstrap because `/health` has no auth | M1, when auth lands |
 
 ---
 

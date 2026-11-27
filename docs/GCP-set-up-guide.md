@@ -6,12 +6,12 @@ Step-by-step provisioning for the ooyok API on GCP. Architecture and reasoning: 
 - **Projects:** `ooyok-staging` now, `ooyok-prod` **at launch**. Project IDs are globally unique, so replace `<staging-project-id>` / `<prod-project-id>` with the real IDs.
 - **Repo:** `ooyok/ooyok-api` on GitHub.
 
-> Steps 1–5 are one-time manual bootstrap (things that must exist before Terraform can run). Everything after is Terraform or CI.
+> Sections 0–5 are one-time manual bootstrap (things that must exist before Terraform can run). Everything after is Terraform or CI.
 
 ## Contents
 0. [Prerequisites](#0-prerequisites)
-1. [Billing and budget](#1-billing-and-budget)
-2. [Create the project](#2-create-the-project)
+1. [Create the project](#1-create-the-project)
+2. [Billing budget](#2-billing-budget)
 3. [Enable APIs](#3-enable-apis)
 4. [Terraform state bucket](#4-terraform-state-bucket)
 5. [GitHub Actions access (Workload Identity Federation)](#5-github-actions-access-workload-identity-federation)
@@ -26,74 +26,105 @@ Step-by-step provisioning for the ooyok API on GCP. Architecture and reasoning: 
 
 ## 0. Prerequisites
 
-Install locally: `gcloud` CLI, Terraform ≥ 1.9, Firebase CLI, Docker, `uv`, `just`.
+Install locally: `gcloud` CLI and Docker now; Terraform ≥ 1.9 before section 7; the Firebase CLI before section 6 (M1).
+
+Use a dedicated gcloud configuration so ooyok commands never run against another project on the same machine. Creating a configuration also makes it the active one:
 
 ```bash
-gcloud auth login
-gcloud auth application-default login
+gcloud config configurations create ooyok
+gcloud auth login <your-google-account>        # skip if `gcloud auth list` already shows it
+gcloud config set account <your-google-account>
+# Switch later with: gcloud config configurations activate ooyok   (or `default` for other work)
 ```
 
-## 1. Billing and budget
-
-Create (or reuse) a billing account in the console, then add a budget for **US$100/month** that alerts at 50%, 90%, and 100%:
+Set these variables in the terminal you run the commands from. They last only for that terminal session, so set them again in a new one:
 
 ```bash
-gcloud billing accounts list
-gcloud billing budgets create \
-  --billing-account=<BILLING_ACCOUNT_ID> \
-  --display-name="ooyok monthly" \
-  --budget-amount=100USD \
-  --threshold-rule=percent=0.5 \
-  --threshold-rule=percent=0.9 \
-  --threshold-rule=percent=1.0
+PROJECT_ID=<staging-project-id>
+BILLING_ACCOUNT_ID=<billing-account-id>        # gcloud billing accounts list
+REGION=asia-east1
+GITHUB_REPO=ooyok/ooyok-api
 ```
 
-A budget only alerts; it does not stop spending.
+Every command below also passes `--project` explicitly. Terraform's credentials (`gcloud auth application-default login`) are set up in section 7.
 
-## 2. Create the project
+## 1. Create the project
 
 ```bash
-gcloud projects create <staging-project-id> --name="ooyok staging"
-gcloud billing projects link <staging-project-id> --billing-account=<BILLING_ACCOUNT_ID>
-gcloud config set project <staging-project-id>
+gcloud projects create "$PROJECT_ID" --name="ooyok staging"
+
+gcloud billing projects link "$PROJECT_ID" --billing-account="$BILLING_ACCOUNT_ID"
+
+# Uses the existing local Application Default Credentials (ADC), to update the quota_project_id field in the local ADC JSON file.
+# Specifies which Google Cloud project accounts for applicable API quota consumption and billing.
+gcloud auth application-default set-quota-project "$PROJECT_ID"
+
+gcloud config set project "$PROJECT_ID"
 ```
+
+If the ID is taken, `projects create` fails: pick another ID, set `PROJECT_ID` again, and rerun. A project ID can never be changed or reused after deletion; the display name can.
 
 Repeat for `<prod-project-id>` **only at launch**.
 
+## 2. Billing budget
+
+Create the budget in the console: **Billing → Budgets & alerts → Create budget**.
+
+- **Name:** `ooyok monthly`
+- **Scope → Projects:** the ooyok project(s) only. If the billing account also pays for other projects, an unscoped budget would count their spending too.
+- **Amount:** 100 USD per month (or the equivalent in the billing account's currency)
+- **Alert thresholds:** 50%, 90%, 100% of actual spend, emailed to billing admins
+
+A budget only alerts; it does not stop spending. Add the prod project to the same budget at launch.
+
 ## 3. Enable APIs
+
+Enable only what the bootstrap itself needs. Terraform enables each service's API in the step that first uses it (Cloud Run and Artifact Registry in M0, Cloud SQL, Pub/Sub, and the rest in M1), so the list of enabled APIs stays in code.
+
+- serviceusage: The API for turning other APIs on and off
+- cloudresourcemanager: Reads and changes projects and their IAM policies
+- storage: cloud storage (e.g., for terraform state ucket)
+- iam: auth
+- sts: 
+  - Security Token Service
+  - exchanges an outside token for a Google one
+  - When GitHub Actions signs in, STS swaps GitHub's OIDC token for a temporary Google token
+- iamcredentials
+  - Issues short-lived credentials for a service account
+  - the temporary token is used to act as github-deployer
 
 ```bash
 gcloud services enable \
-  run.googleapis.com \
-  sqladmin.googleapis.com \
-  compute.googleapis.com \
-  artifactregistry.googleapis.com \
-  secretmanager.googleapis.com \
-  pubsub.googleapis.com \
-  cloudtasks.googleapis.com \
-  cloudscheduler.googleapis.com \
+  serviceusage.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  storage.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   sts.googleapis.com \
-  monitoring.googleapis.com \
-  logging.googleapis.com \
-  cloudtrace.googleapis.com \
-  firebase.googleapis.com \
-  identitytoolkit.googleapis.com \
-  --project=<staging-project-id>
+  --project="$PROJECT_ID"
 ```
+
+Don't enable `compute.googleapis.com` by hand: it creates the default Compute Engine service account with the broad Editor role. Terraform enables it in M1 for the Redis VM, with that default account's roles removed.
 
 ## 4. Terraform state bucket
 
-One bucket per project, with versioning so state can be recovered:
+One bucket per project. Versioning keeps old state versions so a bad apply can be recovered; public access prevention blocks any public sharing, because state can contain secrets.
 
+- `gs://$PROJECT_ID-tfstate`: bucket name
+- `--uniform-bucket-level-access`: Using IAM instead of legacy ACL
+  - IAM offers role based authentication and authorization
+    1. Grant bucket access to a specific role
+    2. Assign the role to one or more principals
 ```bash
-gcloud storage buckets create gs://<staging-project-id>-tfstate \
-  --location=asia-east1 --uniform-bucket-level-access
-gcloud storage buckets update gs://<staging-project-id>-tfstate --versioning
+# Create an bucket for storing teraform state
+gcloud storage buckets create "gs://$PROJECT_ID-tfstate" \
+  --project="$PROJECT_ID" --location="$REGION" \
+  --uniform-bucket-level-access --public-access-prevention
+# Keeps older versions when the teragform state file is replaced or deleted -> setting: Object versioning On
+gcloud storage buckets update "gs://$PROJECT_ID-tfstate" --versioning
 ```
 
-Reference it in `infra/terraform/envs/staging/backend.tf`:
+Section 7 references it in `infra/terraform/envs/staging/backend.tf`:
 
 ```hcl
 terraform {
@@ -106,37 +137,60 @@ terraform {
 
 ## 5. GitHub Actions access (Workload Identity Federation)
 
-No service-account JSON keys. GitHub's OIDC token is exchanged for short-lived GCP credentials.
+No service-account JSON keys. A GitHub workflow gets a signed OIDC token from GitHub; GCP checks the token's claims against the provider's condition and exchanges it for short-lived credentials of the deployer service account.
+
+The condition matches the repository by its **numeric ID**, not its name: if the `ooyok` org or repo were ever renamed or deleted, someone else could create a repo with the same name, but never one with the same ID. It also allows only the `main` branch, so only the deploy workflow on `main` can get credentials.
+
+- pass json object from github api to jq command
+  - `.id`: current object and then id field
+- workload identity pool
+  - The container contains external identities i.e., my github repo
+  ```
+    repository: ooyok/ooyok-api
+    repository_id: 123456789
+    branch: main
+  ```
+
 
 ```bash
-PROJECT_ID=<staging-project-id>
-PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+GITHUB_REPO_ID=$(curl -s "https://api.github.com/repos/$GITHUB_REPO" | jq -r .id)
+echo "$PROJECT_NUMBER $GITHUB_REPO_ID"          # both must be numbers before continuing
 
-# Deployer service account
-gcloud iam service-accounts create github-deployer --project=$PROJECT_ID
+# Deployer service account (no roles yet; see below)
+gcloud iam service-accounts create github-deployer \
+  --display-name="GitHub Actions deployer" --project="$PROJECT_ID"
 
-# Pool + provider, restricted to the ooyok/ooyok-api repo
+# Pool + provider, restricted to this repo's main branch
 gcloud iam workload-identity-pools create github \
-  --location=global --project=$PROJECT_ID
-gcloud iam workload-identity-pools providers create-oidc github-oidc \
-  --location=global --workload-identity-pool=github --project=$PROJECT_ID \
-  --issuer-uri="https://token.actions.githubusercontent.com" \
-  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
-  --attribute-condition="assertion.repository=='ooyok/ooyok-api'"
+  --location=global --display-name="GitHub Actions" --project="$PROJECT_ID"
 
-# Let the repo impersonate the deployer
+# Trust OIDC tokens issued by GitHub Actions, but only accept tokens from this specific repository and its main branch.
+gcloud iam workload-identity-pools providers create-oidc github-oidc \
+  --location=global --workload-identity-pool=github --project="$PROJECT_ID" \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref" \
+  --attribute-condition="assertion.repository_id=='$GITHUB_REPO_ID' && assertion.ref=='refs/heads/main'"
+
+# Let workflows from this repo act as the deployer
 gcloud iam service-accounts add-iam-policy-binding \
-  github-deployer@$PROJECT_ID.iam.gserviceaccount.com \
+  "github-deployer@$PROJECT_ID.iam.gserviceaccount.com" \
   --role=roles/iam.workloadIdentityUser \
-  --member="principalSet://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/ooyok/ooyok-api"
+  --member="principalSet://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository_id/$GITHUB_REPO_ID" \
+  --project="$PROJECT_ID"
+
+# The deploy workflow (section 8) needs these two values
+echo "provider: projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/providers/github-oidc"
+echo "service account: github-deployer@$PROJECT_ID.iam.gserviceaccount.com"
 ```
 
-Deployer roles (grant at project level; Terraform manages them after bootstrap):
-`roles/run.admin`, `roles/artifactregistry.writer`, `roles/iam.serviceAccountUser` (on runtime SAs only), `roles/cloudsql.client` (for the migration job).
+The deployer gets its roles in Terraform (section 7), not here, so they are in code from the start: `roles/run.admin`, `roles/artifactregistry.writer` on the `ooyok` repository, `roles/iam.serviceAccountUser` on the runtime service account only (which Terraform creates), and later `roles/cloudsql.client` for the migration job (M1).
 
-For prod, restrict further with `attribute.ref=='refs/heads/main'` and require a GitHub Environment approval.
+For prod, also require a GitHub Environment approval on `promote.yml`.
 
 ## 6. Firebase Authentication
+
+> **Deferred to M1**, when authentication lands. The M0 walking skeleton (`/health`) has no auth.
 
 1. Firebase console → **Add project** → select the existing `<staging-project-id>` (Firebase attaches to the GCP project).
 2. **Authentication → Sign-in method:** enable **Email/Password** and **Google**.
@@ -216,7 +270,7 @@ Everything that changes when you open to the public, in one place. Most items ar
 
 | Setting | Where | Pre-launch | At launch | Why |
 |---|---|---|---|---|
-| Prod project exists | manual steps 2–6 + `envs/prod` | not created | created | biggest cost saver |
+| Prod project exists | manual sections 1–6 + `envs/prod` | not created | created | biggest cost saver |
 | `enable_lb` | `envs/prod/terraform.tfvars` | `false` | `true` | creates global external Application LB + serverless NEG + managed cert (~$18/mo) |
 | `api_domain` | tfvars | `""` | `api.<domain>` | LB certificate + host |
 | `cloud_run_ingress` | tfvars | `all` | `internal-and-cloud-load-balancing` | block direct `*.run.app` access so all traffic passes the LB + Cloud Armor |
@@ -240,7 +294,7 @@ Everything that changes when you open to the public, in one place. Most items ar
 | Budget | Billing | $100 | revisit with real traffic | — |
 
 ### Launch-day order
-1. Create the prod project (steps 2–6).
+1. Create the prod project (sections 1–6).
 2. `terraform apply` in `envs/prod` with `enable_lb = false`, `cloud_run_ingress = all`.
 3. Promote the current staging image to prod; smoke-test the `*.run.app` URL.
 4. Set `enable_lb = true`, `api_domain`, `enable_cloud_armor = true`, `cloud_armor_waf_preview = true`; apply.
