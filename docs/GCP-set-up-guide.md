@@ -85,7 +85,7 @@ Enable only what the bootstrap itself needs. Terraform enables each service's AP
 - cloudresourcemanager: Reads and changes projects and their IAM policies
 - storage: cloud storage (e.g., for terraform state ucket)
 - iam: auth
-- sts: 
+- sts:
   - Security Token Service
   - exchanges an outside token for a Google one
   - When GitHub Actions signs in, STS swaps GitHub's OIDC token for a temporary Google token
